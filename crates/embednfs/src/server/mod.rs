@@ -351,9 +351,14 @@ impl<F: FileSystem> NfsServer<F> {
             .fs
             .readdir(ctx, &handle, cookie, max_entries, with_attrs)
             .await?;
+        let handles: Vec<_> = page
+            .entries
+            .iter()
+            .map(|entry| entry.handle.clone())
+            .collect();
+        let object_ids = self.register_handles(&handles).await;
         let mut entries = Vec::with_capacity(page.entries.len());
-        for entry in page.entries {
-            let object_id = self.register_handle(&entry.handle).await;
+        for (entry, object_id) in page.entries.into_iter().zip(object_ids) {
             entries.push(DirEntry {
                 name: entry.name,
                 handle: object_id,

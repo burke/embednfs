@@ -28,6 +28,32 @@ impl<F: FileSystem> NfsServer<F> {
         id
     }
 
+    /// Register one directory reply's handles while holding each registry lock once.
+    ///
+    /// READDIR commonly returns hundreds of entries. Calling [`Self::register_handle`]
+    /// for each one otherwise acquires and releases two async locks per entry even though
+    /// the whole reply is already assembled in one task.
+    pub(super) async fn register_handles(&self, handles: &[F::Handle]) -> Vec<ObjectId> {
+        let mut handle_to_object = self.handle_to_object.write().await;
+        let mut object_to_handle = self.object_to_handle.write().await;
+        let mut ids = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let id = match handle_to_object.get(handle).copied() {
+                Some(id) => id,
+                None => {
+                    let id = self
+                        .next_object_id
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = handle_to_object.insert(handle.clone(), id);
+                    let _ = object_to_handle.insert(id, handle.clone());
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        ids
+    }
+
     pub(super) async fn object_from_handle(&self, handle: &F::Handle) -> ServerObject {
         ServerObject::Fs(self.register_handle(handle).await)
     }
@@ -64,5 +90,26 @@ impl<F: FileSystem> NfsServer<F> {
         parent: ObjectId,
     ) {
         let _ = self.getattr(ctx, parent).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_registration_preserves_bijection_and_reuses_existing_ids() {
+        let server = NfsServer::new(crate::MemFs::new());
+        let handles = [41, 42, 41];
+
+        let ids = server.register_handles(&handles).await;
+
+        assert_eq!(ids.len(), handles.len());
+        assert_eq!(ids[0], ids[2]);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(server.handle_to_object.read().await.len(), 2);
+        assert_eq!(server.object_to_handle.read().await.len(), 2);
+        assert_eq!(server.register_handle(&41).await, ids[0]);
+        assert_eq!(server.resolve_backend_handle(ids[1]).await, Ok(42));
     }
 }
